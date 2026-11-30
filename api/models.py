@@ -117,9 +117,6 @@ class ProcurementNotice(models.Model):
     class Kind(models.TextChoices):
         QUOTATION = 'quotation', 'Запрос котировок'
         COMMERCIAL = 'commercial', 'Запрос коммерческих предложений'
-        TENDER = 'tender', 'Конкурс'
-        TWO_STAGE = 'two_stage', 'Двухэтапный конкурс'
-        AUCTION = 'auction', 'Аукцион'
 
     class Category(models.TextChoices):
         GOODS = 'goods', 'Товары'

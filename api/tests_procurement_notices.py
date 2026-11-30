@@ -125,6 +125,12 @@ class ProcurementNoticeTests(APITestCase):
         self.assertIn('deadline', response.data)
         self.assertEqual(self.client.post(URL, payload(deadline=past, status='draft'), format='json').status_code, 201)
 
+    def test_only_quotation_and_commercial_kinds_are_accepted(self):
+        self.as_manager()
+        for kind in ('tender', 'two_stage', 'auction'):
+            self.assertIn('kind', self.client.post(URL, payload(kind=kind), format='json').data, kind)
+        self.assertEqual(self.client.post(URL, payload(kind='commercial'), format='json').status_code, 201)
+
     def test_cancelled_status_is_not_accepted_from_the_form(self):
         self.as_manager()
         self.assertEqual(self.client.post(URL, payload(status='cancelled'), format='json').status_code, 400)
