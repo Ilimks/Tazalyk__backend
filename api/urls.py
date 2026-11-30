@@ -35,6 +35,20 @@ urlpatterns = [
     re_path(r'^procurements/?$', views.ProcurementViewSet.as_view({'get': 'list', 'post': 'create'})),
     path('procurements/export/', procurements_export),
     re_path(r'^procurements/(?P<pk>[^/.]+)/?$', views.ProcurementViewSet.as_view({'get': 'retrieve', 'put': 'update', 'delete': 'destroy'})),
+    re_path(r'^procurement-notices/?$', views.ProcurementNoticeViewSet.as_view({'get': 'list', 'post': 'create'})),
+    re_path(
+        r'^procurement-notices/(?P<pk>\d+)/stages/?$',
+        views.ProcurementNoticeViewSet.as_view({'post': 'save_stage'}),
+    ),
+    re_path(
+        r'^procurement-notices/(?P<pk>\d+)/stages/(?P<kind>[a-z]+)/?$',
+        views.ProcurementNoticeViewSet.as_view({'delete': 'delete_stage'}),
+    ),
+    re_path(r'^procurement-notices/(?P<pk>\d+)/cancel/?$', views.ProcurementNoticeViewSet.as_view({'post': 'cancel'})),
+    re_path(
+        r'^procurement-notices/(?P<pk>\d+)/?$',
+        views.ProcurementNoticeViewSet.as_view({'get': 'retrieve', 'put': 'update', 'delete': 'destroy'}),
+    ),
     re_path(r'^local-acts/?$', views.LocalActViewSet.as_view({'get': 'list', 'post': 'create'})),
     re_path(r'^local-acts/(?P<pk>[^/.]+)/?$', views.LocalActViewSet.as_view({'get': 'retrieve', 'put': 'update', 'delete': 'destroy'})),
     re_path(r'^legislation/?$', views.LegislationViewSet.as_view({'get': 'list', 'post': 'create'})),

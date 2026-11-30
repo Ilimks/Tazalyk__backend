@@ -6,8 +6,11 @@ from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
 
 from api.media_files import FOLDERS, stored_names
-from api.models import LocalAct, Legislation, News, Photo, Video
-from api.serializers import LegislationSerializer, LocalActSerializer, NewsSerializer, PhotoSerializer, VideoSerializer
+from api.models import LocalAct, Legislation, News, Photo, ProcurementNotice, ProcurementNoticeStage, Video
+from api.serializers import (
+    LegislationSerializer, LocalActSerializer, NewsSerializer, PhotoSerializer, ProcurementNoticeSerializer,
+    ProcurementNoticeStageSerializer, VideoSerializer,
+)
 
 OWNERS = (
     (Video, VideoSerializer),
@@ -15,6 +18,8 @@ OWNERS = (
     (News, NewsSerializer),
     (LocalAct, LocalActSerializer),
     (Legislation, LegislationSerializer),
+    (ProcurementNotice, ProcurementNoticeSerializer),
+    (ProcurementNoticeStage, ProcurementNoticeStageSerializer),
 )
 
 

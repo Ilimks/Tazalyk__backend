@@ -8,11 +8,11 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import Throttled
 from shop.contacts import PHONE_RE, international_phone, is_valid_phone
-from .media_files import StoredFilesMixin
+from .media_files import StoredFilesMixin, duplicate_file, stored_names
 from .media_validation import RESUME_MAX_BYTES, detect_resume_type, is_safe_docx, validate_media, validate_media_list
 from .models import (
     Complaint, ComplaintPhoto, Video, Photo, News, Procurement, LocalAct, Legislation, Vacancy, VacancyApplication,
-    SiteSettings,
+    SiteSettings, ProcurementNotice, ProcurementNoticeStage,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,158 @@ class ProcurementSerializer(serializers.ModelSerializer):
         model = Procurement
         fields = ['id', 'number', 'contractNumber', 'supplier', 'type', 'method', 'status', 'date', 'amount', 'created_at', 'updated_at']
         read_only_fields = ['number']
+
+MAX_ATTACHMENTS = 20
+
+
+class AttachmentSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=255)
+    url = serializers.CharField(max_length=2000)
+    size = serializers.IntegerField(min_value=0, required=False, default=0)
+
+    def validate_url(self, value):
+        return validate_media(value, 'document')
+
+
+def attachment_list():
+    return serializers.ListField(
+        child=AttachmentSerializer(), max_length=MAX_ATTACHMENTS, required=False,
+        error_messages={'max_length': f'Не больше {MAX_ATTACHMENTS} файлов.'},
+    )
+
+
+class ProcurementNoticeStageSerializer(StoredFilesMixin, serializers.ModelSerializer):
+    file_folder = 'procurement'
+    attachment_fields = ('attachments',)
+
+    attachments = attachment_list()
+
+    class Meta:
+        model = ProcurementNoticeStage
+        fields = ['kind', 'note', 'attachments', 'published_at', 'updated_at']
+        read_only_fields = ['published_at', 'updated_at']
+
+    def validate(self, attrs):
+        note = attrs.get('note', getattr(self.instance, 'note', ''))
+        attachments = attrs.get('attachments', getattr(self.instance, 'attachments', []))
+        if not note.strip() and not attachments:
+            raise serializers.ValidationError({'attachments': 'Прикрепите файл или напишите пояснение.'})
+        return attrs
+
+
+class ProcurementNoticeSerializer(StoredFilesMixin, serializers.ModelSerializer):
+    file_folder = 'procurement'
+    attachment_fields = ('attachments',)
+
+    attachments = attachment_list()
+    status = serializers.ChoiceField(
+        choices=[ProcurementNotice.Status.DRAFT, ProcurementNotice.Status.PUBLISHED], required=False,
+    )
+    previous = serializers.PrimaryKeyRelatedField(
+        queryset=ProcurementNotice.objects.all(), required=False, allow_null=True,
+    )
+    state = serializers.SerializerMethodField()
+    republished_as = serializers.SerializerMethodField()
+    stages = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ProcurementNotice
+        fields = [
+            'id', 'title', 'kind', 'category', 'deadline', 'description', 'submission', 'contacts', 'attachments',
+            'status', 'state', 'published_at', 'cancelled_at', 'cancel_reason', 'previous', 'republished_as',
+            'stages', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['published_at', 'cancelled_at', 'cancel_reason', 'created_at', 'updated_at']
+
+    def get_state(self, notice):
+        return notice.state()
+
+    def get_republished_as(self, notice):
+        successor = notice.successor()
+        if successor is None:
+            return None
+        if successor.status == ProcurementNotice.Status.DRAFT and not self.context.get('manager'):
+            return None
+        return successor.pk
+
+    def get_stages(self, notice):
+        stages = sorted(notice.stages.all(), key=lambda stage: ProcurementNoticeStage.ORDER.index(stage.kind))
+        return ProcurementNoticeStageSerializer(stages, many=True, context=self.context).data
+
+    def validate_previous(self, previous):
+        if self.instance is not None:
+            if previous != self.instance.previous:
+                raise serializers.ValidationError('Связь с прежним объявлением менять нельзя.')
+            return previous
+        if previous is not None:
+            problem = republish_problem(previous)
+            if problem:
+                raise serializers.ValidationError(problem)
+        return previous
+
+    def validate(self, attrs):
+        Status = ProcurementNotice.Status
+        notice = self.instance
+        now = timezone.now()
+        if notice is not None:
+            if notice.status == Status.CANCELLED:
+                raise serializers.ValidationError('Отменённое объявление менять нельзя.')
+            if notice.status == Status.PUBLISHED and notice.deadline <= now:
+                raise serializers.ValidationError(
+                    'Срок подачи заявок истёк — объявление менять нельзя. '
+                    'Публикуйте этапы, отмените его или опубликуйте повторно.'
+                )
+            if notice.status == Status.PUBLISHED and attrs.get('status') == Status.DRAFT:
+                raise serializers.ValidationError({
+                    'status': 'Опубликованное объявление нельзя вернуть в черновики. Если оно не нужно, отмените его.',
+                })
+
+        status = attrs.get('status', notice.status if notice else Status.DRAFT)
+        deadline = attrs.get('deadline', notice.deadline if notice else None)
+        if status == Status.PUBLISHED and deadline is not None and deadline <= now:
+            raise serializers.ValidationError({'deadline': 'Крайний срок уже прошёл — укажите дату и время в будущем.'})
+        return attrs
+
+    def create(self, validated_data):
+        if validated_data.get('status') == ProcurementNotice.Status.PUBLISHED:
+            validated_data['published_at'] = timezone.now()
+        previous = validated_data.get('previous')
+        if previous is not None and validated_data.get('attachments'):
+            inherited = notice_files(previous)
+            validated_data['attachments'] = [
+                {**item, 'url': duplicate_file(item['url'], self.file_folder)}
+                if stored_names([item['url']]) & inherited else item
+                for item in validated_data['attachments']
+            ]
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        publishing = validated_data.get('status') == ProcurementNotice.Status.PUBLISHED
+        if publishing and instance.published_at is None:
+            validated_data['published_at'] = timezone.now()
+        return super().update(instance, validated_data)
+
+
+def notice_files(notice):
+    names = ProcurementNoticeSerializer.stored_files(notice)
+    for stage in notice.stages.all():
+        names |= ProcurementNoticeStageSerializer.stored_files(stage)
+    return names
+
+
+def republish_problem(previous, now=None):
+    Status = ProcurementNotice.Status
+    if previous.status == Status.DRAFT:
+        return 'Черновик нельзя опубликовать повторно.'
+    if previous.status == Status.PUBLISHED and previous.deadline > (now or timezone.now()):
+        return 'Срок подачи заявок по этому объявлению ещё не истёк.'
+    if ProcurementNoticeStage.Kind.CONTRACT in previous.stage_kinds():
+        return 'По этому объявлению уже заключён договор.'
+    successor = previous.successor()
+    if successor is not None:
+        return f'Это объявление уже опубликовано повторно — № {successor.pk}.'
+    return None
+
 
 class LocalActSerializer(StoredFilesMixin, serializers.ModelSerializer):
     file_folder = 'documents'

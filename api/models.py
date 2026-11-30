@@ -1,5 +1,6 @@
 from django.core.validators import MaxValueValidator
 from django.db import models
+from django.utils import timezone
 import uuid
 import time
 
@@ -111,6 +112,107 @@ class Procurement(models.Model):
     
     def __str__(self):
         return f"{self.number} - {self.contractNumber} - {self.supplier}"
+
+class ProcurementNotice(models.Model):
+    class Kind(models.TextChoices):
+        QUOTATION = 'quotation', 'Запрос котировок'
+        COMMERCIAL = 'commercial', 'Запрос коммерческих предложений'
+        TENDER = 'tender', 'Конкурс'
+        TWO_STAGE = 'two_stage', 'Двухэтапный конкурс'
+        AUCTION = 'auction', 'Аукцион'
+
+    class Category(models.TextChoices):
+        GOODS = 'goods', 'Товары'
+        WORKS = 'works', 'Работы'
+        SERVICES = 'services', 'Услуги'
+
+    class Submission(models.TextChoices):
+        EMAIL = 'email', 'На e-mail'
+        PAPER = 'paper', 'В бумажном виде'
+        EMAIL_PAPER = 'email_paper', 'На e-mail или в бумажном виде'
+
+    class Status(models.TextChoices):
+        DRAFT = 'draft', 'Черновик'
+        PUBLISHED = 'published', 'Опубликовано'
+        CANCELLED = 'cancelled', 'Отменено'
+
+    title = models.CharField('Тема / название', max_length=500)
+    kind = models.CharField('Тип объявления', max_length=20, choices=Kind.choices)
+    category = models.CharField('Категория', max_length=20, choices=Category.choices)
+    deadline = models.DateTimeField('Крайний срок подачи заявок')
+    description = models.TextField('Описание')
+    submission = models.CharField('Способ подачи заявок', max_length=20, choices=Submission.choices)
+    contacts = models.TextField('Куда подавать заявки и контакты')
+    attachments = models.JSONField('Файлы', default=list, blank=True)
+    status = models.CharField('Статус', max_length=20, choices=Status.choices, default=Status.DRAFT)
+    published_at = models.DateTimeField('Опубликовано', null=True, blank=True)
+    cancelled_at = models.DateTimeField('Отменено', null=True, blank=True)
+    cancel_reason = models.TextField('Причина отмены', blank=True)
+    previous = models.OneToOneField(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='republished_as', verbose_name='Повтор объявления',
+    )
+    created_at = models.DateTimeField('Создано', auto_now_add=True)
+    updated_at = models.DateTimeField('Изменено', auto_now=True)
+
+    class Meta:
+        ordering = [models.F('published_at').desc(nulls_first=True), '-created_at']
+        verbose_name = 'Объявление о закупке'
+        verbose_name_plural = 'Объявления о закупках'
+
+    def __str__(self):
+        return f'№ {self.pk} — {self.title}'
+
+    def successor(self):
+        try:
+            return self.republished_as
+        except ProcurementNotice.DoesNotExist:
+            return None
+
+    def stage_kinds(self):
+        return {stage.kind for stage in self.stages.all()}
+
+    def state(self, now=None):
+        if self.status != self.Status.PUBLISHED:
+            return self.status
+        if self.deadline > (now or timezone.now()):
+            return 'accepting'
+        kinds = self.stage_kinds()
+        for kind in reversed(ProcurementNoticeStage.ORDER):
+            if kind in kinds:
+                return kind
+        successor = self.successor()
+        if successor is not None and successor.status != self.Status.DRAFT:
+            return 'republished'
+        return 'review'
+
+
+class ProcurementNoticeStage(models.Model):
+    class Kind(models.TextChoices):
+        PROTOCOL = 'protocol', 'Протокол вскрытия'
+        RESULTS = 'results', 'Итоги'
+        CONTRACT = 'contract', 'Договор'
+        EXECUTION = 'execution', 'Исполнение договора'
+
+    ORDER = (Kind.PROTOCOL, Kind.RESULTS, Kind.CONTRACT, Kind.EXECUTION)
+
+    notice = models.ForeignKey(
+        ProcurementNotice, on_delete=models.CASCADE, related_name='stages', verbose_name='Объявление',
+    )
+    kind = models.CharField('Этап', max_length=20, choices=Kind.choices)
+    note = models.TextField('Пояснение', blank=True)
+    attachments = models.JSONField('Файлы', default=list, blank=True)
+    published_at = models.DateTimeField('Опубликовано', default=timezone.now)
+    updated_at = models.DateTimeField('Изменено', auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['notice', 'kind'], name='unique_procurement_notice_stage')]
+        verbose_name = 'Этап закупки'
+        verbose_name_plural = 'Этапы закупок'
+
+    def __str__(self):
+        return f'{self.get_kind_display()} — № {self.notice_id}'
+
 
 class BaseDocument(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

@@ -17,6 +17,7 @@ SECTIONS = {
     'news': ('news', ('image',)),
     'local_acts': ('documents', ('document',)),
     'legislation': ('documents', ('document',)),
+    'procurement_notices': ('procurement', ('document', 'image')),
 }
 HEAD_BYTES = 16
 

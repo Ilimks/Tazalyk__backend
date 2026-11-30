@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Video, Photo, News, Procurement, LocalAct, Legislation, Vacancy
+from .models import Video, Photo, News, Procurement, LocalAct, Legislation, Vacancy, ProcurementNotice, ProcurementNoticeStage
 
 class BaseDocumentAdmin(admin.ModelAdmin):
     list_display = ['title', 'file_name', 'file_size', 'date', 'created_at']
@@ -56,6 +56,21 @@ class ProcurementAdmin(admin.ModelAdmin):
     search_fields = ['number', 'contractNumber', 'supplier']
     ordering = ['-date', '-created_at']
     readonly_fields = ['id', 'number', 'created_at', 'updated_at']
+
+
+class ProcurementNoticeStageInline(admin.TabularInline):
+    model = ProcurementNoticeStage
+    extra = 0
+    fields = ['kind', 'note', 'attachments', 'published_at']
+
+
+@admin.register(ProcurementNotice)
+class ProcurementNoticeAdmin(admin.ModelAdmin):
+    list_display = ['id', 'title', 'kind', 'category', 'deadline', 'status', 'published_at']
+    list_filter = ['status', 'kind', 'category']
+    search_fields = ['title', 'description']
+    readonly_fields = ['published_at', 'cancelled_at', 'created_at', 'updated_at']
+    inlines = [ProcurementNoticeStageInline]
 
 
 @admin.register(LocalAct)

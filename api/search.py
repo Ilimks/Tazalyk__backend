@@ -2,6 +2,7 @@ import re
 
 from django.db.models import Case, Func, IntegerField, Q, TextField, Value, When
 from django.db.models.functions import Coalesce, Concat, Lower
+from django.utils import timezone
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -9,7 +10,7 @@ from rest_framework.views import APIView
 
 from shop.models import Product
 
-from .models import Legislation, LocalAct, News, Procurement, Vacancy
+from .models import Legislation, LocalAct, News, Procurement, ProcurementNotice, Vacancy
 
 MIN_QUERY_LENGTH = 2
 MAX_QUERY_LENGTH = 100
@@ -197,6 +198,20 @@ def _find_procurements(variants, limit):
     return [_item('procurement', row, row['supplier'], snippet_ru=row['contractNumber'], date=row['date']) for row in rows]
 
 
+def _find_procurement_notices(variants, limit):
+    rows = _search(
+        ProcurementNotice.objects.exclude(status=ProcurementNotice.Status.DRAFT), ['title'], ['description'],
+        variants, limit, ['-published_at', '-created_at'], ['title', 'description', 'published_at'],
+    )
+    return [
+        _item(
+            'procurement_notice', row, row['title'], snippet_ru=_snippet(row['description'], variants),
+            date=timezone.localdate(row['published_at']) if row['published_at'] else None,
+        )
+        for row in rows
+    ]
+
+
 class SearchView(APIView):
     permission_classes = [AllowAny]
     throttle_classes = [ScopedRateThrottle]
@@ -220,6 +235,7 @@ class SearchView(APIView):
                 *_find_vacancies(variants, limit),
                 *_find_documents(LocalAct, 'local_act', variants, limit),
                 *_find_documents(Legislation, 'legislation', variants, limit),
+                *_find_procurement_notices(variants, limit),
                 *_find_procurements(variants, limit),
             ],
         })

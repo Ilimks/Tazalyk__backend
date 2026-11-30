@@ -2,6 +2,7 @@ import hmac
 
 from django.conf import settings
 from django.db.models import Prefetch
+from django.utils import timezone
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils.http import content_disposition_header
@@ -18,10 +19,10 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from .authentication import REFRESH_COOKIE, delete_auth_cookies, require_admin_origin, set_auth_cookies
 from .exports import applications_export_response
 from .list_search import ListSearchFilter
-from .media_files import DeletesStoredFilesMixin
+from .media_files import DeletesStoredFilesMixin, delete_files
 from .models import (
     Complaint, ComplaintPhoto, Video, Photo, News, Procurement, LocalAct, Legislation, Vacancy, VacancyApplication,
-    SiteSettings,
+    SiteSettings, ProcurementNotice, ProcurementNoticeStage,
 )
 from .security_events import log_login_success, log_login_throttled
 from rest_framework import filters
@@ -36,6 +37,7 @@ SECTION_GROUPS = {
     'photos': 'content_managers',
     'news': 'content_managers',
     'procurements': 'procurement_managers',
+    'procurement_notices': 'procurement_managers',
     'local_acts': 'legal_managers',
     'legislation': 'legal_managers',
     'vacancies': 'hr_managers',
@@ -155,6 +157,141 @@ class ProcurementViewSet(viewsets.ModelViewSet):
             return Response(serializer.data, status=status.HTTP_201_CREATED)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+class ProcurementNoticePagination(MediaPagination):
+    page_size = 10
+
+
+def filter_notices(queryset, state, manager):
+    Status = ProcurementNotice.Status
+    now = timezone.now()
+    if state == 'open':
+        return queryset.filter(status=Status.PUBLISHED, deadline__gt=now)
+    if state == 'closed':
+        return queryset.filter(status=Status.PUBLISHED, deadline__lte=now)
+    if state == 'cancelled':
+        return queryset.filter(status=Status.CANCELLED)
+    if state == 'draft' and manager:
+        return queryset.filter(status=Status.DRAFT)
+    if state == 'attention' and manager:
+        return (
+            queryset.filter(status=Status.PUBLISHED, deadline__lte=now, republished_as__isnull=True)
+            .exclude(stages__kind=ProcurementNoticeStage.Kind.RESULTS)
+        )
+    return queryset
+
+
+def stage_problem(notice, kind, now=None):
+    Status = ProcurementNotice.Status
+    Kind = ProcurementNoticeStage.Kind
+    if notice.status == Status.DRAFT:
+        return 'Сначала опубликуйте объявление.'
+    if notice.status == Status.CANCELLED:
+        return 'Объявление отменено — этапы больше не публикуются.'
+    if notice.deadline > (now or timezone.now()):
+        return 'Этапы публикуются после крайнего срока подачи заявок.'
+    kinds = notice.stage_kinds()
+    if kind in (Kind.CONTRACT, Kind.EXECUTION) and notice.successor() is not None:
+        return 'Объявление опубликовано повторно — договор оформляется по новому объявлению.'
+    if kind == Kind.CONTRACT and Kind.RESULTS not in kinds:
+        return 'Сначала опубликуйте итоги.'
+    if kind == Kind.EXECUTION and Kind.CONTRACT not in kinds:
+        return 'Сначала опубликуйте договор.'
+    return None
+
+
+class ProcurementNoticeViewSet(viewsets.ModelViewSet):
+    serializer_class = ProcurementNoticeSerializer
+    permission_classes = [SectionPermission]
+    section = 'procurement_notices'
+    pagination_class = ProcurementNoticePagination
+    filter_backends = [ListSearchFilter]
+    search_text = ['title', 'description']
+
+    def is_manager(self):
+        return can_edit_section(self.request.user, self.section)
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), 'manager': self.is_manager()}
+
+    def get_queryset(self):
+        queryset = ProcurementNotice.objects.select_related('previous', 'republished_as').prefetch_related('stages')
+        manager = self.is_manager()
+        if not manager:
+            queryset = queryset.exclude(status=ProcurementNotice.Status.DRAFT)
+        if self.action == 'list':
+            queryset = filter_notices(queryset, self.request.query_params.get('state'), manager)
+        return queryset
+
+    def notice_response(self, notice, code=status.HTTP_200_OK):
+        return Response(self.get_serializer(self.get_queryset().get(pk=notice.pk)).data, status=code)
+
+    def destroy(self, request, *args, **kwargs):
+        notice = self.get_object()
+        if notice.status != ProcurementNotice.Status.DRAFT and not request.user.is_superuser:
+            return Response(
+                {'detail': 'Опубликованное объявление удалить нельзя — его можно только отменить.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        files = notice_files(notice)
+        notice.delete()
+        delete_files(files)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def save_stage(self, request, pk=None):
+        notice = self.get_object()
+        kind = request.data.get('kind')
+        if kind not in ProcurementNoticeStage.Kind.values:
+            return Response({'kind': ['Неизвестный этап.']}, status=status.HTTP_400_BAD_REQUEST)
+        problem = stage_problem(notice, kind)
+        if problem:
+            return Response({'detail': problem}, status=status.HTTP_400_BAD_REQUEST)
+
+        stage = notice.stages.filter(kind=kind).first()
+        serializer = ProcurementNoticeStageSerializer(stage, data=request.data, context=self.get_serializer_context())
+        serializer.is_valid(raise_exception=True)
+        serializer.save(notice=notice)
+        logger.info('Procurement notice %s stage %s saved by user=%s', notice.pk, kind, request.user.pk)
+        return self.notice_response(notice, status.HTTP_200_OK if stage else status.HTTP_201_CREATED)
+
+    def delete_stage(self, request, pk=None, kind=None):
+        notice = self.get_object()
+        stage = get_object_or_404(notice.stages, kind=kind)
+        order = ProcurementNoticeStage.ORDER
+        later = [item for item in order[order.index(kind) + 1:] if item in notice.stage_kinds()]
+        if later:
+            label = ProcurementNoticeStage.Kind(later[0]).label.lower()
+            return Response(
+                {'detail': f'Сначала уберите следующий этап — {label}.'}, status=status.HTTP_400_BAD_REQUEST,
+            )
+        files = ProcurementNoticeStageSerializer.stored_files(stage)
+        stage.delete()
+        delete_files(files)
+        return self.notice_response(notice)
+
+    def cancel(self, request, pk=None):
+        notice = self.get_object()
+        reason = str(request.data.get('reason') or '').strip()
+        if notice.status != ProcurementNotice.Status.PUBLISHED:
+            return Response(
+                {'detail': 'Отменить можно только опубликованное объявление.'}, status=status.HTTP_400_BAD_REQUEST,
+            )
+        if ProcurementNoticeStage.Kind.CONTRACT in notice.stage_kinds():
+            return Response(
+                {'detail': 'По объявлению заключён договор — отменить его нельзя.'}, status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(reason) < 3:
+            return Response({'reason': ['Укажите причину отмены.']}, status=status.HTTP_400_BAD_REQUEST)
+        if len(reason) > 2000:
+            return Response({'reason': ['Не больше 2000 символов.']}, status=status.HTTP_400_BAD_REQUEST)
+
+        notice.status = ProcurementNotice.Status.CANCELLED
+        notice.cancelled_at = timezone.now()
+        notice.cancel_reason = reason
+        notice.save(update_fields=['status', 'cancelled_at', 'cancel_reason', 'updated_at'])
+        logger.info('Procurement notice %s cancelled by user=%s', notice.pk, request.user.pk)
+        return self.notice_response(notice)
+
 
 class LocalActViewSet(DeletesStoredFilesMixin, viewsets.ModelViewSet):
     queryset = LocalAct.objects.all().order_by('-date', '-created_at')

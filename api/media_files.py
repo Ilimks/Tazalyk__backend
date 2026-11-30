@@ -19,7 +19,7 @@ from .media_validation import DATA_URL_RE
 
 logger = logging.getLogger(__name__)
 
-FOLDERS = ('videos', 'photos', 'news', 'documents')
+FOLDERS = ('videos', 'photos', 'news', 'documents', 'procurement')
 EXTENSIONS = {
     'video/mp4': 'mp4',
     'video/quicktime': 'mov',
@@ -133,6 +133,16 @@ def stored_names(values):
     return {name for name in map(_stored_name, values) if name}
 
 
+def duplicate_file(value, folder):
+    name = _stored_name(value)
+    if not name or not default_storage.exists(name):
+        return value
+    extension = os.path.splitext(name)[1]
+    with default_storage.open(name, 'rb') as source:
+        copy = default_storage.save(f'{folder}/{uuid.uuid4().hex}{extension}', source)
+    return default_storage.url(copy)
+
+
 def delete_files(names):
     for name in names:
         default_storage.delete(name)
@@ -151,6 +161,7 @@ class StoredFilesMixin:
     file_folder = ''
     file_fields = ()
     file_list_fields = ()
+    attachment_fields = ()
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -159,6 +170,8 @@ class StoredFilesMixin:
             data[field] = public_url(data[field], request)
         for field in self.file_list_fields:
             data[field] = [public_url(item, request) for item in data[field]]
+        for field in self.attachment_fields:
+            data[field] = [{**item, 'url': public_url(item['url'], request)} for item in data[field]]
         return data
 
     def create(self, validated_data):
@@ -179,6 +192,9 @@ class StoredFilesMixin:
         for field in cls.file_list_fields:
             if field in stored:
                 stored[field] = [store_file(item, cls.file_folder) for item in stored[field] if item]
+        for field in cls.attachment_fields:
+            if field in stored:
+                stored[field] = [{**item, 'url': store_file(item['url'], cls.file_folder)} for item in stored[field]]
         return stored
 
     @classmethod
@@ -186,6 +202,8 @@ class StoredFilesMixin:
         values = [getattr(instance, field) for field in cls.file_fields]
         for field in cls.file_list_fields:
             values.extend(getattr(instance, field) or [])
+        for field in cls.attachment_fields:
+            values.extend(item.get('url') for item in getattr(instance, field) or [])
         return stored_names(values)
 
 
