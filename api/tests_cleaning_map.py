@@ -147,3 +147,70 @@ class NumberingExistingAppealsTests(APITestCase):
         migration.number_existing(apps, None)
         numbers = dict(Complaint.objects.values_list('full_name', 'number'))
         self.assertEqual(numbers, {'первая': 1, 'вторая': 2, 'третья': 3})
+
+
+class ScheduleTests(CleaningMapTestCase):
+    def test_dates_and_schedule_are_saved_and_public(self):
+        res = self.create(starts_on='2026-12-02', ends_on='2026-12-15', schedule='ежедневно 6:00–9:00')
+        self.assertEqual(res.status_code, 201, res.data)
+        self.client.force_authenticate(None)
+        item = self.client.get(PUBLIC_URL).data['items'][0]
+        self.assertEqual((item['starts_on'], item['ends_on']), ('2026-12-02', '2026-12-15'))
+        self.assertEqual(item['schedule'], 'ежедневно 6:00–9:00')
+
+    def test_end_before_start_is_refused(self):
+        res = self.create(starts_on='2026-12-15', ends_on='2026-12-02')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('ends_on', res.data)
+
+    def test_changing_only_the_end_is_checked_against_the_saved_start(self):
+        item_id = self.create(starts_on='2026-12-10').data['id']
+        res = self.client.patch(f'{ITEMS_URL}{item_id}/', {'ends_on': '2026-12-01'}, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.client.patch(f'{ITEMS_URL}{item_id}/', {'ends_on': '2026-12-20'}, format='json').status_code, 200)
+
+    def test_dates_are_optional(self):
+        res = self.create()
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertIsNone(res.data['starts_on'])
+        self.assertEqual(res.data['schedule'], '')
+
+
+class StreetSearchTests(CleaningMapTestCase):
+    URL = '/api/cleaning-map/streets/'
+
+    def test_finds_a_street_by_russian_or_kyrgyz_name(self):
+        self.client.force_authenticate(self.editor)
+        for query in ('чуй', 'Чүй проспекти', 'ПРОСПЕКТ ЧУЙ'):
+            names = [row['name'] for row in self.client.get(self.URL, {'q': query}).data['results']]
+            self.assertTrue(any('Чуй' in name for name in names), (query, names))
+
+    def test_result_has_lines_inside_bishkek(self):
+        self.client.force_authenticate(self.editor)
+        street = self.client.get(self.URL, {'q': 'Ахунбаева'}).data['results'][0]
+        self.assertIn('Ахунбаева', street['name'])
+        self.assertTrue(street['lines'])
+        for line in street['lines']:
+            self.assertGreaterEqual(len(line), 2)
+            for lat, lon in line:
+                self.assertTrue(42.6 < lat < 43.1 and 74.3 < lon < 74.9)
+
+    def test_streets_starting_with_the_query_come_first_and_list_is_limited(self):
+        self.client.force_authenticate(self.editor)
+        results = self.client.get(self.URL, {'q': 'улица'}).data['results']
+        self.assertLessEqual(len(results), 8)
+        self.assertEqual(self.client.get(self.URL, {'q': 'ч'}).data['results'], [])
+        self.assertEqual(self.client.get(self.URL, {'q': 'нет такой улицы zzz'}).data['results'], [])
+
+    def test_only_map_editors_can_search(self):
+        self.client.force_authenticate(None)
+        self.assertIn(self.client.get(self.URL, {'q': 'чуй'}).status_code, (401, 403))
+        self.client.force_authenticate(self.complaints)
+        self.assertEqual(self.client.get(self.URL, {'q': 'чуй'}).status_code, 403)
+
+    def test_main_avenue_comes_before_numbered_side_streets(self):
+        self.client.force_authenticate(self.editor)
+        names = [row['name'] for row in self.client.get(self.URL, {'q': 'Чуй'}).data['results']]
+        self.assertIn('Чуй', names[0])
+        self.assertFalse(any(char.isdigit() for char in names[0]), names)
+        self.assertTrue(any('роспект' in name for name in names[:2]), names)

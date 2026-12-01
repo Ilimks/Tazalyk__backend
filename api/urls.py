@@ -65,6 +65,7 @@ urlpatterns = [
     re_path(r'^complaints/(?P<pk>[^/.]+)/?$', views.ComplaintViewSet.as_view({'get': 'retrieve', 'patch': 'partial_update', 'delete': 'destroy'})),
     
     re_path(r'^cleaning-map/?$', views.CleaningMapView.as_view()),
+    re_path(r'^cleaning-map/streets/?$', views.StreetSearchView.as_view()),
     re_path(r'^cleaning-map/items/?$', views.CleaningMapItemViewSet.as_view({'get': 'list', 'post': 'create'})),
     re_path(
         r'^cleaning-map/items/(?P<pk>\d+)/?$',

@@ -30,6 +30,7 @@ from .models import (
 )
 from .complaint_mail import build_reply, replies_enabled
 from .districts import DISTRICT_CHOICES, district_shapes
+from .streets import find_streets
 from .security_events import log_login_success, log_login_throttled
 from rest_framework import filters
 from .serializers import *
@@ -591,6 +592,18 @@ class CleaningMapItemViewSet(viewsets.ModelViewSet):
     def perform_destroy(self, instance):
         logger.info('Карта очистки: %s удалил %s (%s)', self.request.user.username, instance.pk, instance.name)
         instance.delete()
+
+
+class StreetSearchPermission(BasePermission):
+    def has_permission(self, request, view):
+        return can_edit_section(request.user, 'cleaning_map')
+
+
+class StreetSearchView(APIView):
+    permission_classes = [StreetSearchPermission]
+
+    def get(self, request):
+        return Response({'results': find_streets(request.query_params.get('q', ''))})
 
 
 class CleaningMapView(APIView):

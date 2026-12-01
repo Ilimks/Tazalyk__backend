@@ -511,7 +511,8 @@ class CleaningMapItemSerializer(serializers.ModelSerializer):
         model = CleaningMapItem
         fields = [
             'id', 'kind', 'kind_label', 'name', 'name_ky', 'district', 'district_label', 'status', 'status_label',
-            'note', 'note_ky', 'points', 'updated_by_name', 'created_at', 'updated_at',
+            'note', 'note_ky', 'schedule', 'schedule_ky', 'starts_on', 'ends_on', 'points', 'updated_by_name',
+            'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'updated_by_name', 'created_at', 'updated_at']
 
@@ -523,6 +524,13 @@ class CleaningMapItemSerializer(serializers.ModelSerializer):
 
     def validate_name_ky(self, value):
         return ' '.join(value.split())
+
+    def validate(self, attrs):
+        starts = attrs.get('starts_on', getattr(self.instance, 'starts_on', None))
+        ends = attrs.get('ends_on', getattr(self.instance, 'ends_on', None))
+        if starts and ends and ends < starts:
+            raise serializers.ValidationError({'ends_on': 'Окончание работ не может быть раньше начала.'})
+        return attrs
 
     def validate_points(self, value):
         if not isinstance(value, list) or len(value) < 2:
@@ -547,4 +555,7 @@ class CleaningMapItemSerializer(serializers.ModelSerializer):
 class PublicCleaningMapItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = CleaningMapItem
-        fields = ['id', 'kind', 'name', 'name_ky', 'district', 'status', 'note', 'note_ky', 'points', 'updated_at']
+        fields = [
+            'id', 'kind', 'name', 'name_ky', 'district', 'status', 'note', 'note_ky', 'schedule', 'schedule_ky',
+            'starts_on', 'ends_on', 'points', 'updated_at',
+        ]
