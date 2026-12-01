@@ -1,8 +1,12 @@
+from django.conf import settings
 from django.core.validators import MaxValueValidator
-from django.db import models
+from django.db import IntegrityError, models, transaction
+from django.db.models import Max
 from django.utils import timezone
 import uuid
 import time
+
+from .districts import DISTRICT_CHOICES
 
 class Video(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -324,27 +328,38 @@ class VacancyApplication(models.Model):
 
 
 class Complaint(models.Model):
+    APPEAL_CHOICES = [
+        ('complaint', 'Жалоба'),
+        ('suggestion', 'Предложение'),
+        ('gratitude', 'Благодарность'),
+        ('question', 'Вопрос'),
+        ('other', 'Другое'),
+    ]
     TYPE_CHOICES = [
         ('waste_issue', 'Проблема с вывозом отходов'),
         ('billing_error', 'Неправильное начисление за вывоз мусора'),
         ('service_quality', 'Качество услуг'),
-        ('employee_complaint', 'Жалоба на сотрудника'),
+        ('employee_complaint', 'Работа сотрудника'),
         ('other', 'Другое'),
     ]
     STATUS_CHOICES = [
-        ('new', 'Новая'),
+        ('new', 'Новое'),
         ('in_progress', 'В работе'),
-        ('resolved', 'Решена'),
-        ('rejected', 'Отклонена'),
+        ('resolved', 'Решено'),
+        ('rejected', 'Отклонено'),
     ]
+    NUMBER_ATTEMPTS = 5
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    complaint_type = models.CharField(max_length=30, choices=TYPE_CHOICES, verbose_name="Тип обращения")
+    number = models.PositiveIntegerField(unique=True, editable=False, verbose_name="Номер обращения")
+    appeal_type = models.CharField(max_length=20, choices=APPEAL_CHOICES, default='complaint', verbose_name="Тип обращения")
+    complaint_type = models.CharField(max_length=30, choices=TYPE_CHOICES, verbose_name="Тема обращения")
+    district = models.CharField(max_length=20, choices=DISTRICT_CHOICES, blank=True, verbose_name="Район")
     full_name = models.CharField(max_length=200, verbose_name="ФИО")
     email = models.CharField(max_length=254, verbose_name="Электронная почта")
     phone = models.CharField(max_length=50, verbose_name="Телефон")
-    subject = models.CharField(max_length=300, verbose_name="Тема")
-    description = models.TextField(verbose_name="Суть жалобы")
+    subject = models.CharField(max_length=300, verbose_name="Заголовок")
+    description = models.TextField(verbose_name="Текст обращения")
     incident_date = models.DateField(null=True, blank=True, verbose_name="Дата происшествия")
     incident_location = models.CharField(max_length=300, blank=True, verbose_name="Место происшествия")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='new', verbose_name="Статус")
@@ -354,19 +369,34 @@ class Complaint(models.Model):
 
     class Meta:
         ordering = ['-created_at']
-        verbose_name = 'Жалоба'
-        verbose_name_plural = 'Жалобы'
+        verbose_name = 'Обращение'
+        verbose_name_plural = 'Обращения'
         indexes = [
             models.Index(fields=['status', '-created_at'], name='api_complaint_status_created'),
             models.Index(fields=['complaint_type', '-created_at'], name='api_complaint_type_created'),
+            models.Index(fields=['appeal_type', '-created_at'], name='api_complaint_appeal_created'),
+            models.Index(fields=['district', '-created_at'], name='api_complaint_district_created'),
         ]
 
     def __str__(self):
-        return f'{self.full_name} — {self.subject}'
+        return f'№ {self.number} {self.full_name} — {self.subject}'
+
+    def save(self, *args, **kwargs):
+        if self.number is not None:
+            return super().save(*args, **kwargs)
+        for attempt in range(self.NUMBER_ATTEMPTS):
+            self.number = (Complaint.objects.aggregate(last=Max('number'))['last'] or 0) + 1
+            try:
+                with transaction.atomic():
+                    return super().save(*args, **kwargs)
+            except IntegrityError:
+                self.number = None
+                if attempt == self.NUMBER_ATTEMPTS - 1:
+                    raise
 
 
 class ComplaintPhoto(models.Model):
-    complaint = models.ForeignKey(Complaint, on_delete=models.CASCADE, related_name='photos', verbose_name="Жалоба")
+    complaint = models.ForeignKey(Complaint, on_delete=models.CASCADE, related_name='photos', verbose_name="Обращение")
     content = models.BinaryField(verbose_name="Файл")
     content_type = models.CharField(max_length=50, verbose_name="Тип файла")
     size = models.PositiveIntegerField(verbose_name="Размер, байт")
@@ -374,11 +404,65 @@ class ComplaintPhoto(models.Model):
 
     class Meta:
         ordering = ['position', 'id']
-        verbose_name = 'Фото к жалобе'
-        verbose_name_plural = 'Фото к жалобам'
+        verbose_name = 'Фото к обращению'
+        verbose_name_plural = 'Фото к обращениям'
 
     def __str__(self):
         return f'Фото {self.position + 1} — {self.complaint_id}'
+
+
+class ComplaintReply(models.Model):
+    complaint = models.ForeignKey(Complaint, on_delete=models.CASCADE, related_name='replies', verbose_name='Обращение')
+    text = models.TextField('Текст ответа')
+    email = models.CharField('Кому отправлен', max_length=254)
+    sent_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+        verbose_name='Отправил',
+    )
+    sent_by_name = models.CharField('Отправил (логин)', max_length=150, blank=True)
+    sent_at = models.DateTimeField('Отправлен', auto_now_add=True)
+
+    class Meta:
+        ordering = ['sent_at']
+        verbose_name = 'Ответ на обращение'
+        verbose_name_plural = 'Ответы на обращения'
+
+    def __str__(self):
+        return f'Ответ {self.email} — {self.complaint_id}'
+
+
+class CleaningMapItem(models.Model):
+    KIND_CHOICES = [
+        ('street', 'Улица'),
+        ('route', 'Маршрут уборки'),
+    ]
+    STATUS_CHOICES = [
+        ('planned', 'Запланировано'),
+        ('in_progress', 'В работе'),
+        ('done', 'Завершено'),
+        ('problem', 'Проблемный участок'),
+        ('paused', 'Приостановлено'),
+    ]
+
+    kind = models.CharField('Вид', max_length=10, choices=KIND_CHOICES, default='street')
+    name = models.CharField('Название', max_length=200)
+    name_ky = models.CharField('Название (Кыргызча)', max_length=200, blank=True)
+    district = models.CharField('Район', max_length=20, choices=DISTRICT_CHOICES)
+    status = models.CharField('Статус работ', max_length=20, choices=STATUS_CHOICES, default='planned')
+    note = models.CharField('Примечание', max_length=300, blank=True)
+    note_ky = models.CharField('Примечание (Кыргызча)', max_length=300, blank=True)
+    points = models.JSONField('Линия на карте', default=list)
+    updated_by_name = models.CharField('Изменил (логин)', max_length=150, blank=True)
+    created_at = models.DateTimeField('Добавлено', auto_now_add=True)
+    updated_at = models.DateTimeField('Изменено', auto_now=True)
+
+    class Meta:
+        ordering = ['district', 'name', 'id']
+        verbose_name = 'Улица или маршрут уборки'
+        verbose_name_plural = 'Карта санитарной очистки'
+
+    def __str__(self):
+        return f'{self.get_kind_display()} {self.name}'
 
 
 class SiteSettings(models.Model):

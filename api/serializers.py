@@ -11,9 +11,11 @@ from shop.contacts import PHONE_RE, international_phone, is_valid_phone
 from .media_files import StoredFilesMixin, duplicate_file, stored_names
 from .media_validation import RESUME_MAX_BYTES, detect_resume_type, is_safe_docx, validate_media, validate_media_list
 from .models import (
-    Complaint, ComplaintPhoto, Video, Photo, News, Procurement, LocalAct, Legislation, Vacancy, VacancyApplication,
-    SiteSettings, ProcurementNotice, ProcurementNoticeStage,
+    CleaningMapItem, Complaint, ComplaintPhoto, ComplaintReply, Video, Photo, News, Procurement, LocalAct, Legislation,
+    Vacancy, VacancyApplication, SiteSettings, ProcurementNotice, ProcurementNoticeStage,
 )
+from .complaint_mail import replies_enabled
+from .districts import DISTRICT_CHOICES
 
 logger = logging.getLogger(__name__)
 
@@ -387,7 +389,9 @@ def detect_photo_type(content):
 
 
 class ComplaintCreateSerializer(serializers.Serializer):
+    appeal_type = serializers.ChoiceField(choices=Complaint.APPEAL_CHOICES, required=False, default='complaint')
     complaint_type = serializers.ChoiceField(choices=Complaint.TYPE_CHOICES)
+    district = serializers.ChoiceField(choices=DISTRICT_CHOICES, required=False, allow_blank=True, default='')
     full_name = serializers.CharField(max_length=200)
     email = serializers.CharField(max_length=254)
     phone = serializers.CharField(max_length=50)
@@ -449,23 +453,42 @@ class ComplaintPhotoSerializer(serializers.ModelSerializer):
         fields = ['id', 'content_type', 'size']
 
 
+class ComplaintReplySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ComplaintReply
+        fields = ['id', 'text', 'email', 'sent_by_name', 'sent_at']
+
+
+class ComplaintReplyCreateSerializer(serializers.Serializer):
+    text = serializers.CharField(max_length=5000)
+    resolve = serializers.BooleanField(default=True)
+
+
 class ComplaintSerializer(serializers.ModelSerializer):
+    appeal_type_label = serializers.CharField(source='get_appeal_type_display', read_only=True)
     type_label = serializers.CharField(source='get_complaint_type_display', read_only=True)
+    district_label = serializers.CharField(source='get_district_display', read_only=True)
     status_label = serializers.CharField(source='get_status_display', read_only=True)
     photos = ComplaintPhotoSerializer(many=True, read_only=True)
+    replies = ComplaintReplySerializer(many=True, read_only=True)
+    replies_enabled = serializers.SerializerMethodField()
 
     class Meta:
         model = Complaint
         fields = [
-            'id', 'complaint_type', 'type_label', 'full_name', 'email', 'phone', 'subject', 'description',
+            'id', 'number', 'appeal_type', 'appeal_type_label', 'complaint_type', 'type_label', 'district',
+            'district_label', 'full_name', 'email', 'phone', 'subject', 'description',
             'incident_date', 'incident_location', 'photos', 'status', 'status_label', 'manager_note',
-            'created_at', 'updated_at',
+            'replies', 'replies_enabled', 'created_at', 'updated_at',
         ]
         read_only_fields = [
-            'id', 'complaint_type', 'full_name', 'email', 'phone', 'subject', 'description',
-            'incident_date', 'incident_location', 'created_at', 'updated_at',
+            'id', 'number', 'complaint_type', 'full_name', 'email', 'phone', 'subject',
+            'description', 'incident_date', 'incident_location', 'created_at', 'updated_at',
         ]
         extra_kwargs = {'manager_note': {'max_length': 5000}}
+
+    def get_replies_enabled(self, complaint):
+        return replies_enabled()
 
 
 class SiteSettingsSerializer(serializers.ModelSerializer):
@@ -473,3 +496,55 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
         model = SiteSettings
         fields = ['winter_effects', 'updated_at']
         read_only_fields = ['updated_at']
+
+
+CLEANING_MAP_MAX_POINTS = 1000
+CLEANING_MAP_AREA = {'lat': (42.6, 43.1), 'lon': (74.3, 74.9)}
+
+
+class CleaningMapItemSerializer(serializers.ModelSerializer):
+    kind_label = serializers.CharField(source='get_kind_display', read_only=True)
+    district_label = serializers.CharField(source='get_district_display', read_only=True)
+    status_label = serializers.CharField(source='get_status_display', read_only=True)
+
+    class Meta:
+        model = CleaningMapItem
+        fields = [
+            'id', 'kind', 'kind_label', 'name', 'name_ky', 'district', 'district_label', 'status', 'status_label',
+            'note', 'note_ky', 'points', 'updated_by_name', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'updated_by_name', 'created_at', 'updated_at']
+
+    def validate_name(self, value):
+        value = ' '.join(value.split())
+        if not value:
+            raise serializers.ValidationError('Укажите название.')
+        return value
+
+    def validate_name_ky(self, value):
+        return ' '.join(value.split())
+
+    def validate_points(self, value):
+        if not isinstance(value, list) or len(value) < 2:
+            raise serializers.ValidationError('Нарисуйте линию: нужно хотя бы две точки на карте.')
+        if len(value) > CLEANING_MAP_MAX_POINTS:
+            raise serializers.ValidationError(f'Слишком много точек: не больше {CLEANING_MAP_MAX_POINTS}.')
+        points = []
+        for point in value:
+            if (
+                not isinstance(point, (list, tuple)) or len(point) != 2
+                or not all(isinstance(number, (int, float)) and not isinstance(number, bool) for number in point)
+            ):
+                raise serializers.ValidationError('Точка линии должна быть парой чисел: широта и долгота.')
+            lat, lon = (round(float(number), 6) for number in point)
+            (lat_min, lat_max), (lon_min, lon_max) = CLEANING_MAP_AREA['lat'], CLEANING_MAP_AREA['lon']
+            if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+                raise serializers.ValidationError('Линия выходит далеко за пределы Бишкека.')
+            points.append([lat, lon])
+        return points
+
+
+class PublicCleaningMapItemSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CleaningMapItem
+        fields = ['id', 'kind', 'name', 'name_ky', 'district', 'status', 'note', 'note_ky', 'points', 'updated_at']

@@ -69,9 +69,35 @@ class IntakeFromSiteTests(ComplaintsTestCase):
             self.complaint(complaint_type=value)
         self.assertEqual(Complaint.objects.count(), len(Complaint.TYPE_CHOICES))
 
-    def test_answer_gives_back_only_the_id(self):
+    def test_answer_gives_back_the_id_and_number(self):
         res = self.send()
-        self.assertEqual(set(res.data), {'id'})
+        self.assertEqual(set(res.data), {'id', 'number'})
+        self.assertEqual(Complaint.objects.get(pk=res.data['id']).number, res.data['number'])
+
+    def test_appeals_are_numbered_one_after_another(self):
+        first = self.complaint()
+        second = self.complaint()
+        self.assertEqual(second.number, first.number + 1)
+
+    def test_numbers_are_not_reused_after_a_gap(self):
+        first = self.complaint()
+        Complaint.objects.filter(pk=first.pk).update(number=41)
+        self.assertEqual(self.complaint().number, 42)
+
+    def test_type_of_appeal_and_district_are_saved(self):
+        complaint = self.complaint(appeal_type='gratitude', district='sverdlovsky')
+        self.assertEqual(complaint.appeal_type, 'gratitude')
+        self.assertEqual(complaint.district, 'sverdlovsky')
+
+    def test_without_type_of_appeal_it_is_a_complaint_and_district_is_empty(self):
+        complaint = self.complaint()
+        self.assertEqual(complaint.appeal_type, 'complaint')
+        self.assertEqual(complaint.district, '')
+
+    def test_unknown_type_of_appeal_or_district_is_rejected(self):
+        self.assertEqual(self.send(appeal_type='spam').status_code, 400)
+        self.assertEqual(self.send(district='moscow').status_code, 400)
+        self.assertFalse(Complaint.objects.exists())
 
     def test_date_and_place_are_optional(self):
         payload = self.payload()
@@ -142,7 +168,9 @@ class StaffAccessTests(ComplaintsTestCase):
     def setUp(self):
         super().setUp()
         self.waste = self.complaint(photos=[photo()])
-        self.billing = self.complaint(complaint_type='billing_error', full_name='Иванов Иван')
+        self.billing = self.complaint(
+            complaint_type='billing_error', full_name='Иванов Иван', appeal_type='question', district='leninsky',
+        )
 
     def test_visitor_sees_nothing(self):
         self.assertIn(self.client.get(URL).status_code, (401, 403))
@@ -159,8 +187,11 @@ class StaffAccessTests(ComplaintsTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data['count'], 2)
         item = next(row for row in res.data['results'] if row['id'] == str(self.waste.pk))
+        self.assertEqual(item['number'], self.waste.number)
+        self.assertEqual(item['appeal_type_label'], 'Жалоба')
         self.assertEqual(item['type_label'], 'Проблема с вывозом отходов')
-        self.assertEqual(item['status_label'], 'Новая')
+        self.assertEqual(item['district_label'], '')
+        self.assertEqual(item['status_label'], 'Новое')
         self.assertEqual(item['photos'], [{'id': self.waste.photos.get().pk, 'content_type': 'image/jpeg', 'size': len(JPEG)}])
 
     def test_filters_by_type_and_status(self):
@@ -172,19 +203,42 @@ class StaffAccessTests(ComplaintsTestCase):
         res = self.client.get(URL, {'status': 'new'})
         self.assertEqual(res.data['count'], 1)
 
+    def test_filters_by_type_of_appeal_and_district(self):
+        self.client.force_authenticate(self.manager)
+        res = self.client.get(URL, {'appeal_type': 'question'})
+        self.assertEqual([row['full_name'] for row in res.data['results']], ['Иванов Иван'])
+        res = self.client.get(URL, {'district': 'leninsky'})
+        self.assertEqual([row['district_label'] for row in res.data['results']], ['Ленинский район'])
+        res = self.client.get(URL, {'district': 'nowhere'})
+        self.assertEqual(res.data['count'], 2)
+
+    def test_search_finds_an_appeal_by_number(self):
+        self.client.force_authenticate(self.manager)
+        for query in (str(self.billing.number), f'№{self.billing.number}', f'№ {self.billing.number}'):
+            res = self.client.get(URL, {'search': query})
+            self.assertEqual([row['id'] for row in res.data['results']], [str(self.billing.pk)], query)
+        self.assertEqual(self.client.get(URL, {'search': '999999'}).data['count'], 0)
+
     def test_manager_changes_only_status_and_note(self):
         self.client.force_authenticate(self.manager)
         res = self.client.patch(
             f'{URL}{self.waste.pk}/',
-            {'status': 'in_progress', 'manager_note': 'Передано в участок №3', 'full_name': 'Подмена'},
+            {
+                'status': 'in_progress', 'manager_note': 'Передано в участок №3', 'full_name': 'Подмена',
+                'number': 999, 'appeal_type': 'question', 'district': 'oktyabrsky',
+            },
             format='json',
         )
         self.assertEqual(res.status_code, 200, res.data)
 
+        number = self.waste.number
         self.waste.refresh_from_db()
         self.assertEqual(self.waste.status, 'in_progress')
         self.assertEqual(self.waste.manager_note, 'Передано в участок №3')
         self.assertEqual(self.waste.full_name, 'Асанова Айгуль')
+        self.assertEqual(self.waste.number, number)
+        self.assertEqual(self.waste.appeal_type, 'question')
+        self.assertEqual(self.waste.district, 'oktyabrsky')
 
     def test_unknown_status_is_rejected(self):
         self.client.force_authenticate(self.manager)
@@ -216,6 +270,7 @@ class PhotoDownloadTests(ComplaintsTestCase):
         self.assertEqual(res.content, JPEG)
         self.assertEqual(res['Content-Type'], 'image/jpeg')
         self.assertEqual(res['Cache-Control'], 'no-store')
+        self.assertIn(f'obrashchenie-{self.with_photo.number}-foto-1.jpg', res['Content-Disposition'])
 
     def test_visitor_and_other_departments_get_nothing(self):
         self.assertIn(self.client.get(self.url).status_code, (401, 403))

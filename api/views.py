@@ -1,6 +1,10 @@
 import hmac
+import smtplib
 
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
+from django.db import transaction
 from django.db.models import Prefetch
 from django.utils import timezone
 from django.http import HttpResponse
@@ -21,9 +25,11 @@ from .exports import applications_export_response
 from .list_search import ListSearchFilter
 from .media_files import DeletesStoredFilesMixin, delete_files
 from .models import (
-    Complaint, ComplaintPhoto, Video, Photo, News, Procurement, LocalAct, Legislation, Vacancy, VacancyApplication,
-    SiteSettings, ProcurementNotice, ProcurementNoticeStage,
+    CleaningMapItem, Complaint, ComplaintPhoto, ComplaintReply, Video, Photo, News, Procurement, LocalAct, Legislation,
+    Vacancy, VacancyApplication, SiteSettings, ProcurementNotice, ProcurementNoticeStage,
 )
+from .complaint_mail import build_reply, replies_enabled
+from .districts import DISTRICT_CHOICES, district_shapes
 from .security_events import log_login_success, log_login_throttled
 from rest_framework import filters
 from .serializers import *
@@ -43,6 +49,7 @@ SECTION_GROUPS = {
     'vacancies': 'hr_managers',
     'complaints': 'complaints_managers',
     'site_settings': 'content_managers',
+    'cleaning_map': 'content_managers',
 }
 
 def can_edit_section(user, section):
@@ -428,10 +435,11 @@ class ComplaintViewSet(
     filter_backends = [ListSearchFilter]
     search_text = ['full_name', 'email', 'subject', 'description', 'incident_location']
     search_phone = ['phone']
+    search_number = 'number'
 
     def get_queryset(self):
         photos = ComplaintPhoto.objects.defer('content')
-        queryset = Complaint.objects.prefetch_related(Prefetch('photos', queryset=photos))
+        queryset = Complaint.objects.prefetch_related(Prefetch('photos', queryset=photos), 'replies')
         params = self.request.query_params
         status_filter = params.get('status')
         if status_filter in dict(Complaint.STATUS_CHOICES):
@@ -439,6 +447,12 @@ class ComplaintViewSet(
         type_filter = params.get('complaint_type')
         if type_filter in dict(Complaint.TYPE_CHOICES):
             queryset = queryset.filter(complaint_type=type_filter)
+        appeal_filter = params.get('appeal_type')
+        if appeal_filter in dict(Complaint.APPEAL_CHOICES):
+            queryset = queryset.filter(appeal_type=appeal_filter)
+        district_filter = params.get('district')
+        if district_filter in dict(DISTRICT_CHOICES):
+            queryset = queryset.filter(district=district_filter)
         return queryset
 
     def get_serializer_class(self):
@@ -448,7 +462,48 @@ class ComplaintViewSet(
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         complaint = serializer.save()
-        return Response({'id': str(complaint.id)}, status=status.HTTP_201_CREATED)
+        return Response({'id': str(complaint.id), 'number': complaint.number}, status=status.HTTP_201_CREATED)
+
+    def reply(self, request, pk=None):
+        complaint = self.get_object()
+        serializer = ComplaintReplyCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        text = serializer.validated_data['text'].strip()
+        if not text:
+            return Response({'text': ['Напишите текст ответа.']}, status=status.HTTP_400_BAD_REQUEST)
+        if not replies_enabled():
+            return Response(
+                {'detail': 'Отправка ответов на почту ещё не настроена.', 'code': 'replies_not_configured'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        try:
+            validate_email(complaint.email.strip())
+        except DjangoValidationError:
+            return Response(
+                {'detail': 'У заявителя не указана правильная электронная почта.'}, status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            build_reply(complaint, text).send()
+        except (smtplib.SMTPException, OSError) as error:
+            logger.warning('Complaint reply not sent: complaint=%s error=%s', complaint.pk, error.__class__.__name__)
+            return Response(
+                {'detail': 'Почтовый сервер не принял письмо. Ответ не отправлен — попробуйте позже.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        with transaction.atomic():
+            ComplaintReply.objects.create(
+                complaint=complaint, text=text, email=complaint.email.strip(),
+                sent_by=request.user, sent_by_name=request.user.get_username(),
+            )
+            resolve = serializer.validated_data['resolve']
+            next_status = 'resolved' if resolve else ('in_progress' if complaint.status == 'new' else complaint.status)
+            if next_status != complaint.status:
+                complaint.status = next_status
+                complaint.save(update_fields=['status', 'updated_at'])
+        logger.info('Complaint reply sent: complaint=%s by user=%s', complaint.pk, request.user.pk)
+        return Response(ComplaintSerializer(self.get_queryset().get(pk=complaint.pk)).data)
 
     def photo(self, request, pk=None, photo_id=None):
         complaint = self.get_object()
@@ -458,7 +513,9 @@ class ComplaintViewSet(
             bytes(photo.content),
             content_type=photo.content_type,
             headers={
-                'Content-Disposition': content_disposition_header(False, f'zhaloba-foto-{photo.position + 1}.{extension}'),
+                'Content-Disposition': content_disposition_header(
+                    False, f'obrashchenie-{complaint.number}-foto-{photo.position + 1}.{extension}',
+                ),
                 'Cache-Control': 'no-store',
             },
         )
@@ -515,6 +572,36 @@ class LogoutView(APIView):
         response = Response(status=status.HTTP_204_NO_CONTENT)
         delete_auth_cookies(response)
         return response
+
+class CleaningMapItemViewSet(viewsets.ModelViewSet):
+    serializer_class = CleaningMapItemSerializer
+    permission_classes = [SectionPermission]
+    section = 'cleaning_map'
+    queryset = CleaningMapItem.objects.all()
+    pagination_class = None
+
+    def perform_create(self, serializer):
+        item = serializer.save(updated_by_name=self.request.user.get_username())
+        logger.info('Карта очистки: %s добавил %s (%s)', self.request.user.username, item.pk, item.name)
+
+    def perform_update(self, serializer):
+        item = serializer.save(updated_by_name=self.request.user.get_username())
+        logger.info('Карта очистки: %s изменил %s (%s)', self.request.user.username, item.pk, item.name)
+
+    def perform_destroy(self, instance):
+        logger.info('Карта очистки: %s удалил %s (%s)', self.request.user.username, instance.pk, instance.name)
+        instance.delete()
+
+
+class CleaningMapView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response({
+            'districts': district_shapes(),
+            'items': PublicCleaningMapItemSerializer(CleaningMapItem.objects.all(), many=True).data,
+        })
+
 
 class SiteSettingsView(APIView):
     permission_classes = [SectionPermission]

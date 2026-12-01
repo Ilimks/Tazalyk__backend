@@ -61,8 +61,16 @@ urlpatterns = [
     re_path(r'^vacancy-applications/(?P<pk>[^/.]+)/?$', views.VacancyApplicationViewSet.as_view({'get': 'retrieve', 'patch': 'partial_update', 'delete': 'destroy'})),
     re_path(r'^complaints/?$', views.ComplaintViewSet.as_view({'get': 'list', 'post': 'create'})),
     re_path(r'^complaints/(?P<pk>[^/.]+)/photos/(?P<photo_id>\d+)/?$', views.ComplaintViewSet.as_view({'get': 'photo'})),
+    re_path(r'^complaints/(?P<pk>[^/.]+)/reply/?$', views.ComplaintViewSet.as_view({'post': 'reply'})),
     re_path(r'^complaints/(?P<pk>[^/.]+)/?$', views.ComplaintViewSet.as_view({'get': 'retrieve', 'patch': 'partial_update', 'delete': 'destroy'})),
     
+    re_path(r'^cleaning-map/?$', views.CleaningMapView.as_view()),
+    re_path(r'^cleaning-map/items/?$', views.CleaningMapItemViewSet.as_view({'get': 'list', 'post': 'create'})),
+    re_path(
+        r'^cleaning-map/items/(?P<pk>\d+)/?$',
+        views.CleaningMapItemViewSet.as_view({'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy'}),
+    ),
+
     path('search/', SearchView.as_view()),
     path('site-settings/', views.SiteSettingsView.as_view()),
     path('health/', health_check),

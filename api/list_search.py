@@ -46,5 +46,11 @@ class ListSearchFilter(filters.BaseFilterBackend):
                 matches |= Q(**{f'{field}__icontains': word})
             by_text &= matches
 
-        queryset = queryset.filter(by_text | by_phone if digits else by_text)
+        number_field = getattr(view, 'search_number', None)
+        by_number = Q()
+        if number_field and len(words) == 1 and words[0].isascii() and words[0].isdigit() and len(words[0]) <= 9:
+            by_number = Q(**{number_field: int(words[0])})
+
+        matched = by_text | by_phone if digits else by_text
+        queryset = queryset.filter(matched | by_number if by_number else matched)
         return queryset.distinct() if any('__' in field for field in view.search_text) else queryset
