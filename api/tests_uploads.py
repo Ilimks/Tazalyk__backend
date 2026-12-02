@@ -92,7 +92,7 @@ class UploadTests(APITestCase):
         self.client.force_authenticate(self.editor)
         response = self.client.get(self.URL)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['video']['maxBytes'], 100 * 1024 * 1024)
+        self.assertEqual(response.data['video']['maxBytes'], 300 * 1024 * 1024)
         self.assertIn('application/pdf', response.data['document']['types'])
 
     def test_orphan_files_are_cleaned_after_a_day(self):

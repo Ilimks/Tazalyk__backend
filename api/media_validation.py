@@ -44,7 +44,7 @@ DOCUMENT_TYPES = {
 
 KINDS = {
     'image': (IMAGE_TYPES, 20 * MB),
-    'video': (VIDEO_TYPES, 100 * MB),
+    'video': (VIDEO_TYPES, 300 * MB),
     'document': (DOCUMENT_TYPES, 50 * MB),
 }
 
